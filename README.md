@@ -5,6 +5,9 @@
 **在线直接用**：<https://zhang-le-zun.github.io/cat-gif-studio/>
 
 **下载单文件**：<https://github.com/Zhang-le-zun/cat-gif-studio/raw/main/index.html>
+
+**Gitee 镜像**：<https://gitee.com/zhangbuji8018/cat-gif-studio>
+
 （约 5.8 MB，下载后双击就能用：不联网、无依赖、不装任何东西）
 
 ---
