@@ -1116,8 +1116,16 @@ function bobOffset(t, i){
   if(!ANIM.bob || t === Infinity) return 0;
   return Math.sin(t * Math.PI * 2 / BOB_PERIOD + i * 0.8) * (ANIM.bobAmp || 0);
 }
+/* 每个气泡可见到什么时候：这一句念完后，用句间停顿把旧气泡淡出，
+   下一个气泡登场时它已经消失；最后一句留到片尾 */
+function bubbleWindow(i, tm){
+  if(i >= state.bubbles.length - 1) return { start: tm.start, end: Infinity };
+  const next = TIMING(i + 1).start;
+  return { start: tm.start, end: Math.max(tm.textStart, next - 0.01) };
+}
 function drawFrame(g, t){
   g.save();
+  if(t === Infinity) computeEditDy();
   if(state.photo){ drawPhoto(g); }
   else { g.fillStyle = '#F8FCF9'; g.fillRect(0, 0, LOGIC, LOGIC); }
   for(let i = 0; i < state.bubbles.length; i++){
@@ -1126,12 +1134,17 @@ function drawFrame(g, t){
     if(t !== Infinity && t < tm.start) continue;
     let scaleMul = 1, alpha = 1, dy = 0, shown = Infinity;
     if(t !== Infinity){
+      const win = bubbleWindow(i, tm);
+      if(t > win.end) continue;
       const k = clamp((t - tm.start) / 0.42, 0, 1);
       if(ANIM.mode === 'pop') scaleMul = easeOutBack(k);
       else if(ANIM.mode === 'float'){ dy = (1 - easeOutCubic(k)) * 74; }
       alpha = clamp(k * 2.4, 0, 1);
+      if(Number.isFinite(win.end)) alpha *= clamp((win.end - t) / 0.16, 0, 1);
       shown = t < tm.textStart ? 0 : Math.max(0, Math.floor((t - tm.textStart) / tm.charDur) + 1);
       dy += bobOffset(t, i);
+    } else {
+      dy = editOffset(b);
     }
     drawOne(g, b, { scaleMul, alpha, dy, shown, t, cursor:ANIM.cursor, textStart:tm.textStart });
   }
@@ -1707,10 +1720,26 @@ function toLogic(e){
     y: (e.clientY - r.top) / r.height * LOGIC
   };
 }
+/* 编辑态：同组的分句气泡共用同一坐标（播放时严格同位轮播），
+   为了还能点选，编辑态给同组成员加一点纵向级联偏移；播放时不带。 */
+let EDIT_DY = {};
+function computeEditDy(){
+  EDIT_DY = {};
+  const counts = {};
+  for(const b of state.bubbles){
+    if(!b.grp) continue;
+    counts[b.grp] = counts[b.grp] || 0;
+    EDIT_DY[b.id] = counts[b.grp] * 20;
+    counts[b.grp] += 1;
+  }
+}
+function editOffset(b){
+  return (b && EDIT_DY[b.id]) || 0;
+}
 function bubbleBox(b){
   const a = MAP[b.style];
   const w = a.w * b.scale, h = a.h * b.scale;
-  return { x:b.x - w/2, y:b.y - h/2, w, h };
+  return { x:b.x - w/2, y:b.y - h/2 + editOffset(b), w, h };
 }
 function hitTest(p){
   for(let i = state.bubbles.length - 1; i >= 0; i--){
@@ -1753,7 +1782,8 @@ cv.addEventListener('pointerdown', e => {
   const hit = hitTest(p);
   if(hit){
     state.selId = hit.id;
-    drag = { mode:'move', id:hit.id, start:p, x0:hit.x, y0:hit.y, moved:false };
+    drag = { mode:'move', id:hit.id, start:p, x0:hit.x, y0:hit.y, moved:false,
+             group: hit.grp ? state.bubbles.filter(x => x.grp === hit.grp).map(x => ({ id:x.id, x:x.x, y:x.y })) : null };
     try{ cv.setPointerCapture(e.pointerId); }catch(err){}
     cv.classList.add('grabbing');
     syncPanel();
@@ -1775,11 +1805,20 @@ cv.addEventListener('pointermove', e => {
   if(!b) return;
   const p = toLogic(e);
   if(drag.mode === 'move'){
-    const nx = drag.x0 + (p.x - drag.start.x);
-    const ny = drag.y0 + (p.y - drag.start.y);
+    const ddx = p.x - drag.start.x, ddy = p.y - drag.start.y;
+    const nx = drag.x0 + ddx;
+    const ny = drag.y0 + ddy;
     if(Math.abs(nx - drag.x0) > 1 || Math.abs(ny - drag.y0) > 1) drag.moved = true;
     b.x = clamp(nx, -240, LOGIC + 240);
     b.y = clamp(ny, -240, LOGIC + 240);
+    /* 分句组整组一起动，保证播放时仍然同位置 */
+    if(drag.group){
+      for(const m of drag.group){
+        if(m.id === b.id) continue;
+        const mb = state.bubbles.find(x => x.id === m.id);
+        if(mb){ mb.x = clamp(m.x + ddx, -240, LOGIC + 240); mb.y = clamp(m.y + ddy, -240, LOGIC + 240); }
+      }
+    }
   } else {
     const d = Math.max(1, Math.hypot(p.x - b.x, p.y - b.y));
     b.scale = clamp(drag.s0 * d / drag.d0, 0.10, 4);
@@ -1851,7 +1890,7 @@ function positionEditor(){
   const t = a.text;
   const bw = t.w * w, bh = t.h * h;
   const cx = b.x + (t.cx - 0.5) * w;
-  const cy = b.y + (t.cy - 0.5) * h;
+  const cy = b.y + editOffset(b) + (t.cy - 0.5) * h;
   const size = (b._fit ? b._fit.size : b.size);
   editor.style.left = (r.left + (cx - bw/2) * k) + 'px';
   editor.style.top  = (r.top  + (cy - bh/2) * k) + 'px';
@@ -1955,13 +1994,12 @@ function splitSel(){
   const parts = splitSentences(b.text, splitCommaOn());
   if(parts.length < 2){ toast('这段只有一句，不用拆', 2800); syncPanel(); return; }
   const gid = 'g' + Math.random().toString(36).slice(2, 8);
-  const a = MAP[b.style];
-  const h = a ? a.h * b.scale : 260;
   const idx = state.bubbles.indexOf(b);
   b.text = parts[0];
   b.grp = gid;
   for(let k = 1; k < parts.length; k++){
-    const nb = Object.assign({}, b, { id: uid(), text: parts[k], y: clamp(b.y + (h * 1.02 + 10) * k, 40, LOGIC - 40) });
+    /* 同组共用同一坐标：播放时轮流出现在同一个位置 */
+    const nb = Object.assign({}, b, { id: uid(), text: parts[k], x: b.x, y: b.y });
     delete nb._fit;
     state.bubbles.splice(idx + k, 0, nb);
   }
@@ -3137,7 +3175,7 @@ async function boot(){
                   GALLERY, openGallery, closeGallery, galOpen,
                   bubbleBox, positionDel, setTab, setSheet,
                   bobOffset, splitSentences, splitSel, mergeGroup,
-                  TIMING, bubbleLen, tokenize };
+                  TIMING, bubbleLen, tokenize, bubbleWindow, editOffset };
 }
 boot();
 })();
