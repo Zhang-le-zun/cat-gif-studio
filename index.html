@@ -1092,9 +1092,19 @@ function drawOne(g, b, anim){
 /* 时间线：第 i 个气泡的出现时刻、开始打字时刻、每字时长
    0.115 s/字 来自参考视频实测（单音节 90–120 ms） */
 const SYL_SLOT = 0.115;
+/* 每个气泡朗读多少字（与 scheduleVoice 同口径：标点也占位） */
+function bubbleLen(b){
+  return Math.max(1, tokenize((b && b.text) || '').length);
+}
+/* 串行时间轴：第 i 个气泡要等前面所有句子都念完、再加一个句间停顿才开始。
+   以前是 i * ANIM.gap（0.16s），分句后两句会同时出现、同时出声。 */
 function TIMING(i){
   const charDur = SYL_SLOT / clamp(SND.rate, 0.5, 2.5);
-  const start = i * ANIM.gap;
+  const gap = Math.max(0.08, ANIM.gap || 0);
+  let start = 0;
+  for(let k = 0; k < i; k++){
+    start += 0.22 + bubbleLen(state.bubbles[k]) * charDur + gap;
+  }
   return { start, textStart: start + 0.22, charDur };
 }
 const easeOutBack = k => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(k - 1, 3) + c1 * Math.pow(k - 1, 2); };
@@ -3126,7 +3136,8 @@ async function boot(){
                   INTRO, playIntro, skipIntro, introSeek,
                   GALLERY, openGallery, closeGallery, galOpen,
                   bubbleBox, positionDel, setTab, setSheet,
-                  bobOffset, splitSentences, splitSel, mergeGroup };
+                  bobOffset, splitSentences, splitSel, mergeGroup,
+                  TIMING, bubbleLen, tokenize };
 }
 boot();
 })();
