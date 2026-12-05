@@ -1032,15 +1032,18 @@ function drawOne(g, b, anim){
   g.restore();
 
   // 文字（不跟随翻转）
-  const txt = b.text || '';
+  const txt = (anim && anim.text != null) ? anim.text : (b.text || '');
   if(txt.trim() && editingId !== b.id && shown > 0){
     const tp = a.text;
     const bw = tp.w * w, bh = tp.h * h;
     const ox = (tp.cx - 0.5) * w, oy = (tp.cy - 0.5) * h;
     g.save();
     g.beginPath(); g.rect(ox - bw/2, oy - bh/2 - bh*0.08, bw, bh * 1.16); g.clip();
-    const fit = fitText(g, txt, fontCss(b.font), b.size, bw, bh, b.lineHeight);
-    b._fit = fit;
+    let fit = b._fit;
+    if(!fit || b._fitText !== txt){
+      fit = fitText(g, txt, fontCss(b.font), b.size, bw, bh, b.lineHeight);
+      b._fit = fit; b._fitText = txt;
+    }
     g.font = `${fit.size}px ${fontCss(b.font)}`;
     g.textBaseline = 'middle';
     g.textAlign = b.align || 'center';
@@ -1092,20 +1095,44 @@ function drawOne(g, b, anim){
 /* 时间线：第 i 个气泡的出现时刻、开始打字时刻、每字时长
    0.115 s/字 来自参考视频实测（单音节 90–120 ms） */
 const SYL_SLOT = 0.115;
-/* 每个气泡朗读多少字（与 scheduleVoice 同口径：标点也占位） */
-function bubbleLen(b){
-  return Math.max(1, tokenize((b && b.text) || '').length);
+/* 一个气泡里要念的内容：开了分句就按句拆开，否则整段算一句 */
+function bubbleParts(b){
+  if(!b) return [''];
+  if(!b.split) return [b.text || ''];
+  const parts = splitSentences(b.text, splitCommaOn());
+  return parts.length ? parts : [b.text || ''];
 }
-/* 串行时间轴：第 i 个气泡要等前面所有句子都念完、再加一个句间停顿才开始。
-   以前是 i * ANIM.gap（0.16s），分句后两句会同时出现、同时出声。 */
+/* 气泡内每一句的排期（相对气泡起点）：念完 + 句间停顿，再念下一句 */
+function partSchedule(b){
+  const charDur = SYL_SLOT / clamp(SND.rate, 0.5, 2.5);
+  const gap = Math.max(0.08, ANIM.gap || 0);
+  const out = [];
+  let start = 0;
+  for(const text of bubbleParts(b)){
+    const n = Math.max(1, tokenize(text || '').length);
+    const textStart = start + 0.22;
+    const end = textStart + n * charDur;
+    out.push({ text, start, textStart, end, charDur, n });
+    start = end + gap;
+  }
+  return out;
+}
+function bubbleSpan(b){
+  const s = partSchedule(b);
+  return s.length ? s[s.length - 1].end : 0;
+}
+/* 串行时间轴：第 i 个气泡要等前面所有气泡（含其分句）念完、再加一个停顿才开始 */
 function TIMING(i){
   const charDur = SYL_SLOT / clamp(SND.rate, 0.5, 2.5);
   const gap = Math.max(0.08, ANIM.gap || 0);
   let start = 0;
-  for(let k = 0; k < i; k++){
-    start += 0.22 + bubbleLen(state.bubbles[k]) * charDur + gap;
+  for(let k = 0; k < i && k < state.bubbles.length; k++){
+    start += bubbleSpan(state.bubbles[k]) + gap;
   }
   return { start, textStart: start + 0.22, charDur };
+}
+function bubbleLen(b){
+  return Math.max(1, tokenize((b && b.text) || '').length);
 }
 const easeOutBack = k => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(k - 1, 3) + c1 * Math.pow(k - 1, 2); };
 const easeOutCubic = k => 1 - Math.pow(1 - k, 3);
@@ -1116,12 +1143,24 @@ function bobOffset(t, i){
   if(!ANIM.bob || t === Infinity) return 0;
   return Math.sin(t * Math.PI * 2 / BOB_PERIOD + i * 0.8) * (ANIM.bobAmp || 0);
 }
-/* 每个气泡可见到什么时候：这一句念完后，用句间停顿把旧气泡淡出，
-   下一个气泡登场时它已经消失；最后一句留到片尾 */
-function bubbleWindow(i, tm){
-  if(i >= state.bubbles.length - 1) return { start: tm.start, end: Infinity };
-  const next = TIMING(i + 1).start;
-  return { start: tm.start, end: Math.max(tm.textStart, next - 0.01) };
+/* 气泡在某一刻显示哪一句：编辑态永远只显示第一句，播放态按时间轮换 */
+function activePart(b, tm, t, holdLast){
+  const sched = partSchedule(b);
+  if(!sched.length) return null;
+  if(t === Infinity) return { part: sched[0], abs0: tm.start + sched[0].start, abs1: Infinity, index: 0 };
+  for(let k = 0; k < sched.length; k++){
+    const p = sched[k];
+    const a = tm.start + p.start, z = tm.start + p.end;
+    if(t >= a && t < z) return { part: p, abs0: a, abs1: z, index: k };
+  }
+  /* 最后一个气泡的最后一句留到片尾，不要空着 */
+  if(holdLast){
+    const p = sched[sched.length - 1];
+    if(t >= tm.start + p.end){
+      return { part: p, abs0: tm.start + p.start, abs1: Infinity, index: sched.length - 1 };
+    }
+  }
+  return null;
 }
 function drawFrame(g, t){
   g.save();
@@ -1131,22 +1170,25 @@ function drawFrame(g, t){
   for(let i = 0; i < state.bubbles.length; i++){
     const b = state.bubbles[i];
     const tm = TIMING(i);
-    if(t !== Infinity && t < tm.start) continue;
+    const cur = activePart(b, tm, t, i === state.bubbles.length - 1);
+    if(!cur) continue;
+    const sched = partSchedule(b);
+    const isLast = i === state.bubbles.length - 1 && cur.index === sched.length - 1;
     let scaleMul = 1, alpha = 1, dy = 0, shown = Infinity;
     if(t !== Infinity){
-      const win = bubbleWindow(i, tm);
-      if(t > win.end) continue;
-      const k = clamp((t - tm.start) / 0.42, 0, 1);
+      const k = clamp((t - cur.abs0) / 0.42, 0, 1);
       if(ANIM.mode === 'pop') scaleMul = easeOutBack(k);
       else if(ANIM.mode === 'float'){ dy = (1 - easeOutCubic(k)) * 74; }
       alpha = clamp(k * 2.4, 0, 1);
-      if(Number.isFinite(win.end)) alpha *= clamp((win.end - t) / 0.16, 0, 1);
-      shown = t < tm.textStart ? 0 : Math.max(0, Math.floor((t - tm.textStart) / tm.charDur) + 1);
+      if(!isLast) alpha *= clamp((cur.abs1 - t) / 0.16, 0, 1);
+      const ts = tm.start + cur.part.textStart;
+      shown = t < ts ? 0 : Math.max(0, Math.floor((t - ts) / cur.part.charDur) + 1);
       dy += bobOffset(t, i);
     } else {
       dy = editOffset(b);
     }
-    drawOne(g, b, { scaleMul, alpha, dy, shown, t, cursor:ANIM.cursor, textStart:tm.textStart });
+    drawOne(g, b, { scaleMul, alpha, dy, shown, t, cursor:ANIM.cursor,
+                    textStart: tm.start + cur.part.textStart, text: cur.part.text });
   }
   g.restore();
 }
@@ -1435,33 +1477,32 @@ function synthChar(c, dest, t0, dur, hz, ch){
 
 /* 逐字排一个音库音节；实时播放 / 离线渲染 / 导出共用这一条时间线 */
 function scheduleVoice(c, dest, offset){
-  const charDur = SYL_SLOT / clamp(SND.rate, 0.5, 2.5);
   state.bubbles.forEach((b, i) => {
-    const toks = tokenize(b.text || '');
-    if(!toks.length) return;
-    const semis = melody(toks, b.text || '');
     const tm = TIMING(i);
-    for(let j = 0; j < toks.length; j++){
-      if(!toks[j].sound) continue;
-      const semi = semis[j];
-      if(semi === null || semi === undefined) continue;
-      const hz = SND.hz * Math.pow(2, semi / 12);
-      const t0 = offset + tm.textStart + j * charDur;
-      const u = BANK.units[syllableOf(toks[j].ch)];
-      if(!playUnit(c, dest, t0, charDur * 0.76, hz, u)){
-        synthChar(c, dest, t0, charDur * 0.7, hz, toks[j].ch);
+    partSchedule(b).forEach(p => {
+      const toks = tokenize(p.text || '');
+      if(!toks.length) return;
+      const semis = melody(toks, p.text || '');
+      for(let j = 0; j < toks.length; j++){
+        if(!toks[j].sound) continue;
+        const semi = semis[j];
+        if(semi === null || semi === undefined) continue;
+        const hz = SND.hz * Math.pow(2, semi / 12);
+        const t0 = offset + tm.start + p.textStart + j * p.charDur;
+        const u = BANK.units[syllableOf(toks[j].ch)];
+        if(!playUnit(c, dest, t0, p.charDur * 0.76, hz, u)){
+          synthChar(c, dest, t0, p.charDur * 0.7, hz, toks[j].ch);
+        }
       }
-    }
+    });
   });
 }
 
 function totalDuration(){
-  const charDur = SYL_SLOT / clamp(SND.rate, 0.5, 2.5);
   let end = 0.7;
   state.bubbles.forEach((b, i) => {
     const tm = TIMING(i);
-    const n = tokenize(b.text || '').length;   // 与 scheduleVoice 同口径（标点也占位）
-    end = Math.max(end, tm.textStart + Math.max(0, n - 1) * charDur + charDur);
+    end = Math.max(end, tm.start + bubbleSpan(b));
   });
   return end + ANIM.tail;
 }
@@ -1984,42 +2025,52 @@ function splitCommaOn(){
 function syncSplitUI(){
   const b = getSel(), box = document.querySelector('#splitOn');
   if(!b || !box) return;
-  const grp = !!b.grp;
-  box.checked = grp;
-  box.disabled = !grp && splitSentences(b.text, splitCommaOn()).length < 2;
+  const on = !!b.split;
+  box.checked = on;
+  box.disabled = !on && splitSentences(b.text, splitCommaOn()).length < 2;
 }
+/* 分句不再是拆出多个气泡，而是同一个气泡里轮流念几句——编辑态永远只看到一个 */
 function splitSel(){
   const b = getSel();
   if(!b) return;
   const parts = splitSentences(b.text, splitCommaOn());
   if(parts.length < 2){ toast('这段只有一句，不用拆', 2800); syncPanel(); return; }
-  const gid = 'g' + Math.random().toString(36).slice(2, 8);
-  const idx = state.bubbles.indexOf(b);
-  b.text = parts[0];
-  b.grp = gid;
-  for(let k = 1; k < parts.length; k++){
-    /* 同组共用同一坐标：播放时轮流出现在同一个位置 */
-    const nb = Object.assign({}, b, { id: uid(), text: parts[k], x: b.x, y: b.y });
-    delete nb._fit;
-    state.bubbles.splice(idx + k, 0, nb);
-  }
-  state.selId = b.id;
+  b.split = true;
+  delete b.grp; delete b._fit; delete b._fitText;
   pushHistory(); syncPanel(); render();
-  toast('已拆成 ' + parts.length + ' 句', 2600);
+  toast('分句：' + parts.length + ' 句在本气泡内轮流出现', 2600);
 }
 function mergeGroup(b){
   b = b || getSel();
-  if(!b || !b.grp) return;
-  const grp = b.grp;
-  const members = state.bubbles.filter(x => x.grp === grp);
-  if(members.length < 2){ delete b.grp; syncPanel(); render(); return; }
-  const first = members[0];
-  first.text = members.map(x => x.text || '').join('');
-  delete first.grp;
-  state.bubbles = state.bubbles.filter(x => x === first || x.grp !== grp);
-  state.selId = first.id;
+  if(!b) return;
+  if(!b.split && !b.grp) return;
+  b.split = false;
+  delete b.grp; delete b._fit; delete b._fitText;
   pushHistory(); syncPanel(); render();
-  toast('已合并回一个气泡', 2400);
+  toast('已合并成一句', 2400);
+}
+/* 兼容旧版本存下的「同组多气泡」：合并回一个气泡并打开分句 */
+function normalizeState(){
+  if(!state || !Array.isArray(state.bubbles)) return;
+  const groups = {};
+  for(const b of state.bubbles){
+    if(b.grp) (groups[b.grp] = groups[b.grp] || []).push(b);
+  }
+  let changed = false;
+  for(const key in groups){
+    const members = groups[key];
+    if(members.length > 1){
+      const first = members[0];
+      first.text = members.map(x => x.text || '').join('');
+      first.split = true;
+      const drop = new Set(members.slice(1).map(x => x.id));
+      state.bubbles = state.bubbles.filter(x => !drop.has(x.id));
+      if(state.selId && drop.has(state.selId)) state.selId = first.id;
+      changed = true;
+    }
+    members.forEach(x => { delete x.grp; });
+  }
+  return changed;
 }
 
 function dupSel(){
@@ -3175,7 +3226,8 @@ async function boot(){
                   GALLERY, openGallery, closeGallery, galOpen,
                   bubbleBox, positionDel, setTab, setSheet,
                   bobOffset, splitSentences, splitSel, mergeGroup,
-                  TIMING, bubbleLen, tokenize, bubbleWindow, editOffset };
+                  TIMING, bubbleLen, tokenize, bubbleParts, partSchedule, activePart, bubbleSpan,
+                  normalizeState, editOffset };
 }
 boot();
 })();
